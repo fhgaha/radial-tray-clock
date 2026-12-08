@@ -7,17 +7,92 @@ import "core:time"
 
 foreign import gdi32 "system:gdi32.lib"
 foreign import user32 "system:user32.lib"
+foreign import gdiplus "system:gdiplus.lib"
+
+BITMAPINFOHEADER :: struct {
+	biSize:          u32,
+	biWidth:         i32,
+	biHeight:        i32,
+	biPlanes:        u16,
+	biBitCount:      u16,
+	biCompression:   u32,
+	biSizeImage:     u32,
+	biXPelsPerMeter: i32,
+	biYPelsPerMeter: i32,
+	biClrUsed:       u32,
+	biClrImportant:  u32,
+}
+
+BITMAPINFO :: struct {
+	bmiHeader: BITMAPINFOHEADER,
+	bmiColors: [1]u32,
+}
+
+BLENDFUNCTION :: struct {
+	BlendOp:             u8,
+	BlendFlags:          u8,
+	SourceConstantAlpha: u8,
+	AlphaFormat:         u8,
+}
 
 @(default_calling_convention = "system")
 foreign gdi32 {
-	MoveToEx :: proc(hdc: win.HDC, x: i32, y: i32, lppt: ^win.POINT) -> win.BOOL ---
-	LineTo :: proc(hdc: win.HDC, x: i32, y: i32) -> win.BOOL ---
+	CreateCompatibleDC :: proc(hdc: win.HDC) -> win.HDC ---
+	CreateDIBSection :: proc(hdc: win.HDC, pbmi: ^BITMAPINFO, usage: u32, ppvBits: ^rawptr, hSection: win.HANDLE, offset: u32) -> win.HBITMAP ---
+	DeleteDC :: proc(hdc: win.HDC) -> win.BOOL ---
 }
 
 @(default_calling_convention = "system")
 foreign user32 {
 	GetClassNameW :: proc(hWnd: win.HWND, lpClassName: [^]u16, nMaxCount: i32) -> i32 ---
+	UpdateLayeredWindow :: proc(hWnd: win.HWND, hdcDst: win.HDC, pptDst: ^win.POINT, psize: ^win.SIZE, hdcSrc: win.HDC, pptSrc: ^win.POINT, crKey: win.COLORREF, pblend: ^BLENDFUNCTION, dwFlags: u32) -> win.BOOL ---
 }
+
+// GDI+ bindings
+GpGraphics :: distinct rawptr
+GpPen :: distinct rawptr
+GpStatus :: i32
+ARGB :: u32
+
+GdiplusStartupInput :: struct {
+	GdiplusVersion:           u32,
+	DebugEventCallback:       rawptr,
+	SuppressBackgroundThread: win.BOOL,
+	SuppressExternalCodecs:   win.BOOL,
+}
+
+@(default_calling_convention = "system")
+foreign gdiplus {
+	GdiplusStartup :: proc(token: ^uintptr, input: ^GdiplusStartupInput, output: rawptr) -> GpStatus ---
+	GdiplusShutdown :: proc(token: uintptr) ---
+	GdipCreateFromHDC :: proc(hdc: win.HDC, graphics: ^GpGraphics) -> GpStatus ---
+	GdipDeleteGraphics :: proc(graphics: GpGraphics) -> GpStatus ---
+	GdipGraphicsClear :: proc(graphics: GpGraphics, color: ARGB) -> GpStatus ---
+	GdipSetSmoothingMode :: proc(graphics: GpGraphics, smoothingMode: i32) -> GpStatus ---
+	GdipCreatePen1 :: proc(color: ARGB, width: f32, unit: i32, pen: ^GpPen) -> GpStatus ---
+	GdipDeletePen :: proc(pen: GpPen) -> GpStatus ---
+	GdipDrawEllipse :: proc(graphics: GpGraphics, pen: GpPen, x: f32, y: f32, width: f32, height: f32) -> GpStatus ---
+	GdipDrawLine :: proc(graphics: GpGraphics, pen: GpPen, x1: f32, y1: f32, x2: f32, y2: f32) -> GpStatus ---
+}
+
+// Windows 10 Acrylic structs
+ACCENT_POLICY :: struct {
+	AccentState:   u32,
+	AccentFlags:   u32,
+	GradientColor: u32,
+	AnimationId:   u32,
+}
+
+WINDOWCOMPOSITIONATTRIBDATA :: struct {
+	Attrib: u32,
+	pvData: rawptr,
+	cbData: uint,
+}
+
+SetWindowCompositionAttributeProc :: #type proc "system" (
+	hwnd: win.HWND,
+	data: ^WINDOWCOMPOSITIONATTRIBDATA,
+) -> win.BOOL
 
 WM_TRAYICON :: win.WM_APP + 1
 ID_TRAY_ICON :: 1
@@ -25,18 +100,25 @@ ID_MENU_EXIT :: 1001
 TIMER_MAIN :: 1
 
 POPUP_SIZE :: 240
-GAP :: 6
+GAP :: 0
 
 nid: win.NOTIFYICONDATAW
 popup_hwnd: win.HWND
 attached_to_flyout: bool = false
 last_sec: int = -1
 win10_clock_flyout_rect: win.RECT
+gdip_token: uintptr
 
 main :: proc() {
+	gdip_input := GdiplusStartupInput {
+		GdiplusVersion = 1,
+	}
+	GdiplusStartup(&gdip_token, &gdip_input, nil)
+	defer GdiplusShutdown(gdip_token)
+
 	hInstance := win.HINSTANCE(win.GetModuleHandleW(nil))
 
-	// 1. Скрытое окно для иконки в трее
+	// 1. Hidden tray window
 	tray_class: cstring16 = win.L("RadialClockTrayClass")
 	wc_tray := win.WNDCLASSEXW {
 		cbSize        = size_of(win.WNDCLASSEXW),
@@ -61,24 +143,22 @@ main :: proc() {
 		nil,
 	)
 
-	// 2. Всплывающее окно радиальных часов
+	// 2. Layered popup window (required for Windows 10 Acrylic blur)
 	popup_class: cstring16 = win.L("RadialClockPopupClass")
 	wc_popup := win.WNDCLASSEXW {
 		cbSize        = size_of(win.WNDCLASSEXW),
-		style         = win.CS_HREDRAW | win.CS_VREDRAW,
 		lpfnWndProc   = popup_wnd_proc,
 		hInstance     = hInstance,
 		hCursor       = win.LoadCursorW(nil, cstring16(rawptr(win.IDC_ARROW))),
-		hbrBackground = win.HBRUSH(win.GetStockObject(win.BLACK_BRUSH)),
 		lpszClassName = popup_class,
 	}
 	win.RegisterClassExW(&wc_popup)
 
 	popup_hwnd = win.CreateWindowExW(
-		win.WS_EX_TOPMOST | win.WS_EX_TOOLWINDOW | win.WS_EX_NOACTIVATE,
+		win.WS_EX_LAYERED | win.WS_EX_TOPMOST | win.WS_EX_TOOLWINDOW | win.WS_EX_NOACTIVATE,
 		popup_class,
 		win.L("Radial Clock"),
-		win.WS_POPUP | win.WS_BORDER,
+		win.WS_POPUP,
 		0,
 		0,
 		POPUP_SIZE,
@@ -89,7 +169,9 @@ main :: proc() {
 		nil,
 	)
 
-	// Иконка в трее
+	enable_win10_acrylic(popup_hwnd)
+
+	// Tray icon
 	nid.cbSize = size_of(win.NOTIFYICONDATAW)
 	nid.hWnd = tray_hwnd
 	nid.uID = ID_TRAY_ICON
@@ -101,7 +183,6 @@ main :: proc() {
 	mem.copy(&nid.szTip[0], rawptr(tip), 19 * size_of(u16))
 	win.Shell_NotifyIconW(win.NIM_ADD, &nid)
 
-	// Один общий таймер на 50 мс: проверяет календарь и обновляет секунды без рассинхрона
 	win.SetTimer(popup_hwnd, TIMER_MAIN, 50, nil)
 
 	msg: win.MSG
@@ -109,6 +190,30 @@ main :: proc() {
 		win.TranslateMessage(&msg)
 		win.DispatchMessageW(&msg)
 	}
+}
+
+enable_win10_acrylic :: proc "system" (hwnd: win.HWND) {
+	user32_mod := win.GetModuleHandleW(win.L("user32.dll"))
+	if user32_mod == nil {
+		return
+	}
+	fn_ptr := win.GetProcAddress(user32_mod, "SetWindowCompositionAttribute")
+	if fn_ptr == nil {
+		return
+	}
+	set_wca := SetWindowCompositionAttributeProc(fn_ptr)
+
+	accent := ACCENT_POLICY {
+		AccentState   = 4,
+		AccentFlags   = 2,
+		GradientColor = 0xFF000000, 
+	}
+	data := WINDOWCOMPOSITIONATTRIBDATA {
+		Attrib = 19,
+		pvData = &accent,
+		cbData = size_of(ACCENT_POLICY),
+	}
+	set_wca(hwnd, &data)
 }
 
 is_win10_clock_flyout_focused :: proc "system" (
@@ -172,12 +277,13 @@ sync_with_win10_clock :: proc "system" () {
 		flyout_w := rect.right - rect.left
 
 		x := rect.left
-		y := rect.top - POPUP_SIZE
+		y := rect.top - POPUP_SIZE - GAP
 		if y < 0 {
 			y = 0
 		}
 
 		if !attached_to_flyout {
+			render_layered_clock(x, y, flyout_w, POPUP_SIZE)
 			win.SetWindowPos(
 				popup_hwnd,
 				win.HWND_TOPMOST,
@@ -187,9 +293,9 @@ sync_with_win10_clock :: proc "system" () {
 				POPUP_SIZE,
 				win.SWP_SHOWWINDOW | win.SWP_NOACTIVATE,
 			)
-			win.InvalidateRect(popup_hwnd, nil, true)
 			attached_to_flyout = true
 		} else {
+			render_layered_clock(x, y, flyout_w, POPUP_SIZE)
 			win.SetWindowPos(
 				popup_hwnd,
 				win.HWND_TOPMOST,
@@ -197,7 +303,7 @@ sync_with_win10_clock :: proc "system" () {
 				y,
 				flyout_w,
 				POPUP_SIZE,
-				win.SWP_NOSIZE | win.SWP_NOACTIVATE,
+				win.SWP_NOACTIVATE,
 			)
 		}
 	} else if attached_to_flyout {
@@ -258,99 +364,139 @@ popup_wnd_proc :: proc "system" (
 	case win.WM_TIMER:
 		if wParam == TIMER_MAIN {
 			sync_with_win10_clock()
-			if win.IsWindowVisible(hwnd) {
+			if attached_to_flyout {
 				_, _, s := time.clock_from_time(time.now())
 				if s != last_sec {
 					last_sec = s
-					win.InvalidateRect(hwnd, nil, false)
+					flyout_w := win10_clock_flyout_rect.right - win10_clock_flyout_rect.left
+					x := win10_clock_flyout_rect.left
+					y := max(i32(0), win10_clock_flyout_rect.top - POPUP_SIZE - GAP)
+					render_layered_clock(x, y, flyout_w, POPUP_SIZE)
 				}
 			}
 		}
-		return 0
-
-	case win.WM_PAINT:
-		ps: win.PAINTSTRUCT
-		hdc := win.BeginPaint(hwnd, &ps)
-		draw_radial_clock(hdc)
-		win.EndPaint(hwnd, &ps)
 		return 0
 	}
 	return win.DefWindowProcW(hwnd, msg, wParam, lParam)
 }
 
-draw_radial_clock :: proc "system" (hdc: win.HDC) {
-	flyout_w := win10_clock_flyout_rect.right - win10_clock_flyout_rect.left
-	if flyout_w <= 0 {
-		flyout_w = POPUP_SIZE
-	}
-
-	bg_brush := win.CreateSolidBrush(win.RGB(32, 32, 32))
-	defer win.DeleteObject(win.HGDIOBJ(bg_brush))
-	rect := win.RECT{0, 0, flyout_w, POPUP_SIZE}
-	win.FillRect(hdc, &rect, bg_brush)
-
-	cx := i32(flyout_w / 2)
-	cy := i32(POPUP_SIZE / 2)
-	radius := f64(POPUP_SIZE / 2 - 20)
-
-	ring_pen := win.CreatePen(win.PS_SOLID, 2, win.RGB(90, 90, 90))
-	old_pen := win.SelectObject(hdc, win.HGDIOBJ(ring_pen))
-	old_brush := win.SelectObject(hdc, win.GetStockObject(win.NULL_BRUSH))
-	win.Ellipse(hdc, cx - i32(radius), cy - i32(radius), cx + i32(radius), cy + i32(radius))
-	win.SelectObject(hdc, old_brush)
-	win.SelectObject(hdc, old_pen)
-	win.DeleteObject(win.HGDIOBJ(ring_pen))
-
-	for i in 0 ..< 12 {
-		angle := f64(i) * (math.PI / 6.0) - (math.PI / 2.0)
-		x1 := cx + i32(math.cos(angle) * (radius - 10))
-		y1 := cy + i32(math.sin(angle) * (radius - 10))
-		x2 := cx + i32(math.cos(angle) * radius)
-		y2 := cy + i32(math.sin(angle) * radius)
-		draw_hand(hdc, x1, y1, x2, y2, 2, win.RGB(180, 180, 180))
-	}
-
-	now_msk := time.time_add(time.now(), 3 * time.Hour)
-	h, m, s := time.clock_from_time(now_msk)
-
-	sec_angle := f64(s) * (math.PI / 30.0) - (math.PI / 2.0)
-	min_angle := (f64(m) + f64(s) / 60.0) * (math.PI / 30.0) - (math.PI / 2.0)
-	hour_angle := (f64(h % 12) + f64(m) / 60.0) * (math.PI / 6.0) - (math.PI / 2.0)
-
-	draw_hand(
-		hdc,
-		cx,
-		cy,
-		cx + i32(math.cos(hour_angle) * (radius * 0.50)),
-		cy + i32(math.sin(hour_angle) * (radius * 0.50)),
-		4,
-		win.RGB(255, 255, 255),
-	)
-	draw_hand(
-		hdc,
-		cx,
-		cy,
-		cx + i32(math.cos(min_angle) * (radius * 0.75)),
-		cy + i32(math.sin(min_angle) * (radius * 0.75)),
-		3,
-		win.RGB(220, 220, 220),
-	)
-	draw_hand(
-		hdc,
-		cx,
-		cy,
-		cx + i32(math.cos(sec_angle) * (radius * 0.85)),
-		cy + i32(math.sin(sec_angle) * (radius * 0.85)),
-		1,
-		win.RGB(0, 150, 255),
-	)
+argb :: proc "system" (a, r, g, b: u8) -> ARGB {
+	return (ARGB(a) << 24) | (ARGB(r) << 16) | (ARGB(g) << 8) | ARGB(b)
 }
 
-draw_hand :: proc "system" (hdc: win.HDC, x1, y1, x2, y2: i32, width: i32, color: win.COLORREF) {
-	pen := win.CreatePen(win.PS_SOLID, width, color)
-	old := win.SelectObject(hdc, win.HGDIOBJ(pen))
-	MoveToEx(hdc, x1, y1, nil)
-	LineTo(hdc, x2, y2)
-	win.SelectObject(hdc, old)
-	win.DeleteObject(win.HGDIOBJ(pen))
+render_layered_clock :: proc "system" (x, y, w, h: i32) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+
+	screen_dc := win.GetDC(nil)
+	defer win.ReleaseDC(nil, screen_dc)
+
+	mem_dc := CreateCompatibleDC(screen_dc)
+	defer DeleteDC(mem_dc)
+
+	bmi := BITMAPINFO {
+		bmiHeader = BITMAPINFOHEADER {
+			biSize        = size_of(BITMAPINFOHEADER),
+			biWidth       = w,
+			biHeight      = -h, // top-down DIB
+			biPlanes      = 1,
+			biBitCount    = 32,
+			biCompression = 0, // BI_RGB
+		},
+	}
+
+	bits: rawptr
+	dib := CreateDIBSection(mem_dc, &bmi, 0, &bits, nil, 0)
+	if dib == nil {
+		return
+	}
+	defer win.DeleteObject(win.HGDIOBJ(dib))
+	old_bmp := win.SelectObject(mem_dc, win.HGDIOBJ(dib))
+	defer win.SelectObject(mem_dc, old_bmp)
+	gfx: GpGraphics
+	GdipCreateFromHDC(mem_dc, &gfx)
+	defer GdipDeleteGraphics(gfx)
+	GdipSetSmoothingMode(gfx, 4) // SmoothingModeAntiAlias
+	// Clear with alpha = 1 (0x01000000): transparent enough for DWM Acrylic blur to show through,
+	// while non-zero alpha keeps DWM Acrylic active and catches mouse hover properly.
+	GdipGraphicsClear(gfx, argb(1, 0, 0, 0))
+	// Subtle border & divider matching Windows 10 flyout
+	border_pen: GpPen
+	GdipCreatePen1(argb(180, 75, 75, 75), 1.0, 2, &border_pen)
+	GdipDrawLine(gfx, border_pen, 0.5, 0.5, f32(w) - 0.5, 0.5)
+	GdipDrawLine(gfx, border_pen, 0.5, 0.5, 0.5, f32(h))
+	GdipDrawLine(gfx, border_pen, f32(w) - 0.5, 0.5, f32(w) - 0.5, f32(h))
+	GdipDrawLine(gfx, border_pen, 0, f32(h) - 0.5, f32(w), f32(h) - 0.5)
+	GdipDeletePen(border_pen)
+	cx := f32(w) / 2.0
+	cy := f32(h) / 2.0
+	radius := f32(h) / 2.0 - 22.0
+	// Outer dial ring
+	ring_pen: GpPen
+	GdipCreatePen1(argb(255, 110, 110, 110), 1.5, 2, &ring_pen)
+	GdipDrawEllipse(gfx, ring_pen, cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+	GdipDeletePen(ring_pen)
+	// Hour ticks
+	tick_pen: GpPen
+	GdipCreatePen1(argb(255, 190, 190, 190), 1.8, 2, &tick_pen)
+	for i in 0 ..< 12 {
+		angle := f64(i) * (math.PI / 6.0) - (math.PI / 2.0)
+		x1 := cx + f32(math.cos(angle)) * (radius - 10.0)
+		y1 := cy + f32(math.sin(angle)) * (radius - 10.0)
+		x2 := cx + f32(math.cos(angle)) * radius
+		y2 := cy + f32(math.sin(angle)) * radius
+		GdipDrawLine(gfx, tick_pen, x1, y1, x2, y2)
+	}
+	GdipDeletePen(tick_pen)
+	// Moscow Time (UTC+3)
+	now_msk := time.time_add(time.now(), 3 * time.Hour)
+	hr, mn, sc := time.clock_from_time(now_msk)
+	sec_angle := f64(sc) * (math.PI / 30.0) - (math.PI / 2.0)
+	min_angle := (f64(mn) + f64(sc) / 60.0) * (math.PI / 30.0) - (math.PI / 2.0)
+	hour_angle := (f64(hr % 12) + f64(mn) / 60.0) * (math.PI / 6.0) - (math.PI / 2.0)
+	// Hands
+	draw_gp_hand(
+		gfx,
+		cx,
+		cy,
+		cx + f32(math.cos(hour_angle)) * (radius * 0.50),
+		cy + f32(math.sin(hour_angle)) * (radius * 0.50),
+		3.5,
+		argb(255, 255, 255, 255),
+	)
+	draw_gp_hand(
+		gfx,
+		cx,
+		cy,
+		cx + f32(math.cos(min_angle)) * (radius * 0.75),
+		cy + f32(math.sin(min_angle)) * (radius * 0.75),
+		2.5,
+		argb(255, 225, 225, 225),
+	)
+	draw_gp_hand(
+		gfx,
+		cx,
+		cy,
+		cx + f32(math.cos(sec_angle)) * (radius * 0.85),
+		cy + f32(math.sin(sec_angle)) * (radius * 0.85),
+		1.5,
+		argb(255, 0, 150, 255),
+	)
+	pt_dst := win.POINT{x, y}
+	sz := win.SIZE{w, h}
+	pt_src := win.POINT{0, 0}
+	blend := BLENDFUNCTION {
+		BlendOp             = 0, // AC_SRC_OVER
+		BlendFlags          = 0,
+		SourceConstantAlpha = 255,
+		AlphaFormat         = 1, // AC_SRC_ALPHA
+	}
+	UpdateLayeredWindow(popup_hwnd, screen_dc, &pt_dst, &sz, mem_dc, &pt_src, 0, &blend, 2) // ULW_ALPHA = 2
+}
+draw_gp_hand :: proc "system" (gfx: GpGraphics, x1, y1, x2, y2, width: f32, color: ARGB) {
+	pen: GpPen
+	GdipCreatePen1(color, width, 2, &pen)
+	GdipDrawLine(gfx, pen, x1, y1, x2, y2)
+	GdipDeletePen(pen)
 }

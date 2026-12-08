@@ -206,7 +206,7 @@ enable_win10_acrylic :: proc "system" (hwnd: win.HWND) {
 	accent := ACCENT_POLICY {
 		AccentState   = 4,
 		AccentFlags   = 2,
-		GradientColor = 0xFF000000, 
+		GradientColor = 0xFF000000,
 	}
 	data := WINDOWCOMPOSITIONATTRIBDATA {
 		Attrib = 19,
@@ -421,6 +421,7 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 	// Clear with alpha = 1 (0x01000000): transparent enough for DWM Acrylic blur to show through,
 	// while non-zero alpha keeps DWM Acrylic active and catches mouse hover properly.
 	GdipGraphicsClear(gfx, argb(1, 0, 0, 0))
+	
 	// Subtle border & divider matching Windows 10 flyout
 	border_pen: GpPen
 	GdipCreatePen1(argb(180, 75, 75, 75), 1.0, 2, &border_pen)
@@ -429,14 +430,16 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 	GdipDrawLine(gfx, border_pen, f32(w) - 0.5, 0.5, f32(w) - 0.5, f32(h))
 	GdipDrawLine(gfx, border_pen, 0, f32(h) - 0.5, f32(w), f32(h) - 0.5)
 	GdipDeletePen(border_pen)
+	
+	// Outer dial ring
 	cx := f32(w) / 2.0
 	cy := f32(h) / 2.0
 	radius := f32(h) / 2.0 - 22.0
-	// Outer dial ring
 	ring_pen: GpPen
-	GdipCreatePen1(argb(255, 110, 110, 110), 1.5, 2, &ring_pen)
+	GdipCreatePen1(argb(255, 110, 110, 110), 3, 2, &ring_pen)
 	GdipDrawEllipse(gfx, ring_pen, cx - radius, cy - radius, radius * 2.0, radius * 2.0)
 	GdipDeletePen(ring_pen)
+	
 	// Hour ticks
 	tick_pen: GpPen
 	GdipCreatePen1(argb(255, 190, 190, 190), 1.8, 2, &tick_pen)
@@ -494,6 +497,7 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 	}
 	UpdateLayeredWindow(popup_hwnd, screen_dc, &pt_dst, &sz, mem_dc, &pt_src, 0, &blend, 2) // ULW_ALPHA = 2
 }
+
 draw_gp_hand :: proc "system" (gfx: GpGraphics, x1, y1, x2, y2, width: f32, color: ARGB) {
 	pen: GpPen
 	GdipCreatePen1(color, width, 2, &pen)

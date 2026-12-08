@@ -68,6 +68,7 @@ main :: proc() {
 		style         = win.CS_HREDRAW | win.CS_VREDRAW,
 		lpfnWndProc   = popup_wnd_proc,
 		hInstance     = hInstance,
+		hCursor       = win.LoadCursorW(nil, cstring16(rawptr(win.IDC_ARROW))),
 		hbrBackground = win.HBRUSH(win.GetStockObject(win.BLACK_BRUSH)),
 		lpszClassName = popup_class,
 	}

@@ -9,6 +9,7 @@ foreign import gdi32 "system:gdi32.lib"
 foreign import user32 "system:user32.lib"
 foreign import gdiplus "system:gdiplus.lib"
 
+
 BITMAPINFOHEADER :: struct {
 	biSize:          u32,
 	biWidth:         i32,
@@ -61,6 +62,8 @@ GdiplusStartupInput :: struct {
 	SuppressExternalCodecs:   win.BOOL,
 }
 
+GpBrush :: distinct rawptr
+
 @(default_calling_convention = "system")
 foreign gdiplus {
 	GdiplusStartup :: proc(token: ^uintptr, input: ^GdiplusStartupInput, output: rawptr) -> GpStatus ---
@@ -71,10 +74,12 @@ foreign gdiplus {
 	GdipSetSmoothingMode :: proc(graphics: GpGraphics, smoothingMode: i32) -> GpStatus ---
 	GdipCreatePen1 :: proc(color: ARGB, width: f32, unit: i32, pen: ^GpPen) -> GpStatus ---
 	GdipDeletePen :: proc(pen: GpPen) -> GpStatus ---
+	GdipCreateSolidFill :: proc(color: ARGB, brush: ^GpBrush) -> GpStatus ---
+	GdipDeleteBrush :: proc(brush: GpBrush) -> GpStatus ---
+	GdipFillRectangle :: proc(graphics: GpGraphics, brush: GpBrush, x: f32, y: f32, width: f32, height: f32) -> GpStatus ---
 	GdipDrawEllipse :: proc(graphics: GpGraphics, pen: GpPen, x: f32, y: f32, width: f32, height: f32) -> GpStatus ---
 	GdipDrawLine :: proc(graphics: GpGraphics, pen: GpPen, x1: f32, y1: f32, x2: f32, y2: f32) -> GpStatus ---
 }
-
 // Windows 10 Acrylic structs
 ACCENT_POLICY :: struct {
 	AccentState:   u32,
@@ -204,9 +209,9 @@ enable_win10_acrylic :: proc "system" (hwnd: win.HWND) {
 	set_wca := SetWindowCompositionAttributeProc(fn_ptr)
 
 	accent := ACCENT_POLICY {
-		AccentState   = 4,
-		AccentFlags   = 2,
-		GradientColor = 0xFF000000,
+		AccentState   = 3, // ACCENT_ENABLE_BLURBEHIND — работает с попиксельной альфой GDI+
+		AccentFlags   = 0x20 | 0x40 | 0x80 | 0x100,
+		GradientColor = 0,
 	}
 	data := WINDOWCOMPOSITIONATTRIBDATA {
 		Attrib = 19,
@@ -418,19 +423,36 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 	GdipCreateFromHDC(mem_dc, &gfx)
 	defer GdipDeleteGraphics(gfx)
 	GdipSetSmoothingMode(gfx, 4) // SmoothingModeAntiAlias
-	// Clear with alpha = 1 (0x01000000): transparent enough for DWM Acrylic blur to show through,
-	// while non-zero alpha keeps DWM Acrylic active and catches mouse hover properly.
-	GdipGraphicsClear(gfx, argb(1, 0, 0, 0))
-	
+	// 1. Вся область очищается с альфой 1 — здесь будет размытый контур Acrylic
+	GdipGraphicsClear(gfx, argb(175, 0, 0, 0))
+
+	// 2. Внутренняя область заливается сплошным чёрным (alpha = 255)
+	OUTLINE_W :: f32(1.0) // Толщина размытой рамки вокруг прямоугольника
+	inner_brush: GpBrush
+	GdipCreateSolidFill(argb(150, 0, 0, 0), &inner_brush)
+	GdipFillRectangle(
+		gfx,
+		inner_brush,
+		OUTLINE_W,
+		OUTLINE_W,
+		f32(w) - OUTLINE_W * 2.0,
+		f32(h) - OUTLINE_W * 2.0,
+	)
+	GdipDeleteBrush(inner_brush)
+
 	// Subtle border & divider matching Windows 10 flyout
 	border_pen: GpPen
 	GdipCreatePen1(argb(180, 75, 75, 75), 1.0, 2, &border_pen)
-	GdipDrawLine(gfx, border_pen, 0.5, 0.5, f32(w) - 0.5, 0.5)
-	GdipDrawLine(gfx, border_pen, 0.5, 0.5, 0.5, f32(h))
-	GdipDrawLine(gfx, border_pen, f32(w) - 0.5, 0.5, f32(w) - 0.5, f32(h))
-	GdipDrawLine(gfx, border_pen, 0, f32(h) - 0.5, f32(w), f32(h) - 0.5)
+	// GdipDrawLine(gfx, border_pen, 0.5, 0.5, f32(w) - 0.5, 0.5)
+	// GdipDrawLine(gfx, border_pen, 0.5, 0.5, 0.5, f32(h))
+	// GdipDrawLine(gfx, border_pen, f32(w) - 0.5, 0.5, f32(w) - 0.5, f32(h))
+	// GdipDrawLine(gfx, border_pen, 0, f32(h) - 0.5, f32(w), f32(h) - 0.5)
+	GdipDrawLine(gfx, border_pen, 0, 0, f32(w), 0)
+	GdipDrawLine(gfx, border_pen, 0, 0, 0, f32(h))
+	GdipDrawLine(gfx, border_pen, f32(w), 0, f32(w), f32(h))
+	GdipDrawLine(gfx, border_pen, 0, f32(h), f32(w), f32(h))
 	GdipDeletePen(border_pen)
-	
+
 	// Outer dial ring
 	cx := f32(w) / 2.0
 	cy := f32(h) / 2.0
@@ -439,7 +461,7 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 	GdipCreatePen1(argb(255, 110, 110, 110), 3, 2, &ring_pen)
 	GdipDrawEllipse(gfx, ring_pen, cx - radius, cy - radius, radius * 2.0, radius * 2.0)
 	GdipDeletePen(ring_pen)
-	
+
 	// Hour ticks
 	tick_pen: GpPen
 	GdipCreatePen1(argb(255, 190, 190, 190), 1.8, 2, &tick_pen)

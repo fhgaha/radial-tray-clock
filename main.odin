@@ -8,7 +8,7 @@ import "core:time"
 foreign import gdi32 "system:gdi32.lib"
 foreign import user32 "system:user32.lib"
 foreign import gdiplus "system:gdiplus.lib"
-
+foreign import advapi32 "system:advapi32.lib"
 
 BITMAPINFOHEADER :: struct {
 	biSize:          u32,
@@ -54,6 +54,7 @@ GpGraphics :: distinct rawptr
 GpPen :: distinct rawptr
 GpStatus :: i32
 ARGB :: u32
+GpBrush :: distinct rawptr
 
 GdiplusStartupInput :: struct {
 	GdiplusVersion:           u32,
@@ -61,8 +62,6 @@ GdiplusStartupInput :: struct {
 	SuppressBackgroundThread: win.BOOL,
 	SuppressExternalCodecs:   win.BOOL,
 }
-
-GpBrush :: distinct rawptr
 
 @(default_calling_convention = "system")
 foreign gdiplus {
@@ -80,6 +79,13 @@ foreign gdiplus {
 	GdipDrawEllipse :: proc(graphics: GpGraphics, pen: GpPen, x: f32, y: f32, width: f32, height: f32) -> GpStatus ---
 	GdipDrawLine :: proc(graphics: GpGraphics, pen: GpPen, x1: f32, y1: f32, x2: f32, y2: f32) -> GpStatus ---
 }
+
+
+@(default_calling_convention = "system")
+foreign advapi32 {
+	RegQueryValueExW :: proc(hKey: win.HKEY, lpValueName: cstring16, lpReserved: ^u32, lpType: ^u32, lpData: ^win.BYTE, lpcbData: ^u32) -> i32 ---
+}
+
 // Windows 10 Acrylic structs
 ACCENT_POLICY :: struct {
 	AccentState:   u32,
@@ -115,27 +121,40 @@ win10_clock_flyout_rect: win.RECT
 gdip_token: uintptr
 
 main :: proc() {
-	gdip_input := GdiplusStartupInput {
-		GdiplusVersion = 1,
-	}
-	GdiplusStartup(&gdip_token, &gdip_input, nil)
+	init_gpiplus()
 	defer GdiplusShutdown(gdip_token)
 
-	hInstance := win.HINSTANCE(win.GetModuleHandleW(nil))
+	instance := win.HINSTANCE(win.GetModuleHandleW(nil))
+	tray_hwnd := create_tray_window(instance)
+	popup_hwnd := create_clock_popup(instance)
 
-	// 1. Hidden tray window
-	tray_class: cstring16 = win.L("RadialClockTrayClass")
-	wc_tray := win.WNDCLASSEXW {
+	enable_win10_acrylic(popup_hwnd)
+	add_tray_icon(tray_hwnd)
+	win.SetTimer(popup_hwnd, TIMER_MAIN, 50, nil)
+
+	run_message_loop()
+}
+
+init_gpiplus :: proc() {
+	input := GdiplusStartupInput {
+		GdiplusVersion = 1,
+	}
+	GdiplusStartup(&gdip_token, &input, nil)
+}
+
+create_tray_window :: proc(instance: win.HINSTANCE) -> win.HWND {
+	class_name: cstring16 = win.L("RadialClockTrayClass")
+	wc := win.WNDCLASSEXW {
 		cbSize        = size_of(win.WNDCLASSEXW),
 		lpfnWndProc   = tray_wnd_proc,
-		hInstance     = hInstance,
-		lpszClassName = tray_class,
+		hInstance     = instance,
+		lpszClassName = class_name,
 	}
-	win.RegisterClassExW(&wc_tray)
+	win.RegisterClassExW(&wc)
 
-	tray_hwnd := win.CreateWindowExW(
+	return win.CreateWindowExW(
 		0,
-		tray_class,
+		class_name,
 		win.L("RadialClockTray"),
 		0,
 		0,
@@ -144,24 +163,26 @@ main :: proc() {
 		0,
 		nil,
 		nil,
-		hInstance,
+		instance,
 		nil,
 	)
+}
 
-	// 2. Layered popup window (required for Windows 10 Acrylic blur)
-	popup_class: cstring16 = win.L("RadialClockPopupClass")
-	wc_popup := win.WNDCLASSEXW {
+create_clock_popup :: proc(instance: win.HINSTANCE) -> win.HWND {
+	class_name: cstring16 = win.L("RadialClockPopupClass")
+	wc := win.WNDCLASSEXW {
 		cbSize        = size_of(win.WNDCLASSEXW),
 		lpfnWndProc   = popup_wnd_proc,
-		hInstance     = hInstance,
+		hInstance     = instance,
 		hCursor       = win.LoadCursorW(nil, cstring16(rawptr(win.IDC_ARROW))),
-		lpszClassName = popup_class,
+		lpszClassName = class_name,
 	}
-	win.RegisterClassExW(&wc_popup)
+	win.RegisterClassExW(&wc)
 
-	popup_hwnd = win.CreateWindowExW(
-		win.WS_EX_LAYERED | win.WS_EX_TOPMOST | win.WS_EX_TOOLWINDOW | win.WS_EX_NOACTIVATE,
-		popup_class,
+	ex_style := win.WS_EX_LAYERED | win.WS_EX_TOPMOST | win.WS_EX_TOOLWINDOW | win.WS_EX_NOACTIVATE
+	return win.CreateWindowExW(
+		ex_style,
+		class_name,
 		win.L("Radial Clock"),
 		win.WS_POPUP,
 		0,
@@ -170,31 +191,9 @@ main :: proc() {
 		POPUP_SIZE,
 		nil,
 		nil,
-		hInstance,
+		instance,
 		nil,
 	)
-
-	enable_win10_acrylic(popup_hwnd)
-
-	// Tray icon
-	nid.cbSize = size_of(win.NOTIFYICONDATAW)
-	nid.hWnd = tray_hwnd
-	nid.uID = ID_TRAY_ICON
-	nid.uFlags = win.NIF_ICON | win.NIF_MESSAGE | win.NIF_TIP
-	nid.uCallbackMessage = WM_TRAYICON
-	nid.hIcon = win.LoadIconW(nil, cstring16(rawptr(win.IDI_APPLICATION)))
-
-	tip: cstring16 = win.L("Radial Clock (MSK)")
-	mem.copy(&nid.szTip[0], rawptr(tip), 19 * size_of(u16))
-	win.Shell_NotifyIconW(win.NIM_ADD, &nid)
-
-	win.SetTimer(popup_hwnd, TIMER_MAIN, 50, nil)
-
-	msg: win.MSG
-	for win.GetMessageW(&msg, nil, 0, 0) > 0 {
-		win.TranslateMessage(&msg)
-		win.DispatchMessageW(&msg)
-	}
 }
 
 enable_win10_acrylic :: proc "system" (hwnd: win.HWND) {
@@ -221,56 +220,26 @@ enable_win10_acrylic :: proc "system" (hwnd: win.HWND) {
 	set_wca(hwnd, &data)
 }
 
-is_win10_clock_flyout_focused :: proc "system" (
-	hwnd: win.HWND,
-) -> (
-	rect: win.RECT,
-	focused: bool,
-) {
-	if hwnd == nil || hwnd == popup_hwnd {
-		return
+add_tray_icon :: proc(tray_hwnd: win.HWND) {
+	nid = win.NOTIFYICONDATAW {
+		cbSize           = size_of(win.NOTIFYICONDATAW),
+		hWnd             = tray_hwnd,
+		uID              = ID_TRAY_ICON,
+		uFlags           = win.NIF_ICON | win.NIF_MESSAGE | win.NIF_TIP,
+		uCallbackMessage = WM_TRAYICON,
+		hIcon            = win.LoadIconW(nil, cstring16(rawptr(win.IDI_APPLICATION))),
 	}
-
-	class_buf: [128]u16
-	class_len := GetClassNameW(hwnd, &class_buf[0], 128)
-	if class_len <= 0 {
-		return
-	}
-
-	is_uwp_flyout :=
-		utf16_equals(&class_buf[0], class_len, "Windows.UI.Core.CoreWindow") ||
-		utf16_equals(&class_buf[0], class_len, "ApplicationFrameWindow") ||
-		utf16_equals(&class_buf[0], class_len, "ClockFlyoutWindow")
-
-	if !is_uwp_flyout {
-		return
-	}
-
-	win.GetWindowRect(hwnd, &rect)
-	w := rect.right - rect.left
-	h := rect.bottom - rect.top
-
-	work_area: win.RECT
-	win.SystemParametersInfoW(win.SPI_GETWORKAREA, 0, &work_area, 0)
-
-	near_right := math.abs(rect.right - work_area.right) <= 20
-	near_bottom := math.abs(rect.bottom - work_area.bottom) <= 20
-	valid_size := w >= 300 && w <= 500 && h >= 300 && h <= 850
-
-	focused = near_right && near_bottom && valid_size
-	return
+	tip := win.L("Radial Clock (MSK)")
+	mem.copy(&nid.szTip[0], rawptr(tip), 19 * size_of(u16))
+	win.Shell_NotifyIconW(win.NIM_ADD, &nid)
 }
 
-utf16_equals :: proc "system" (buf: [^]u16, buf_len: i32, target: string) -> bool {
-	if int(buf_len) != len(target) {
-		return false
+run_message_loop :: proc() {
+	msg: win.MSG
+	for win.GetMessageW(&msg, nil, 0, 0) > 0 {
+		win.TranslateMessage(&msg)
+		win.DispatchMessageW(&msg)
 	}
-	for i in 0 ..< buf_len {
-		if buf[i] != u16(target[i]) {
-			return false
-		}
-	}
-	return true
 }
 
 sync_with_win10_clock :: proc "system" () {
@@ -315,6 +284,46 @@ sync_with_win10_clock :: proc "system" () {
 		win.ShowWindow(popup_hwnd, win.SW_HIDE)
 		attached_to_flyout = false
 	}
+}
+
+is_win10_clock_flyout_focused :: proc "system" (
+	hwnd: win.HWND,
+) -> (
+	rect: win.RECT,
+	focused: bool,
+) {
+	if hwnd == nil || hwnd == popup_hwnd {
+		return
+	}
+
+	class_buf: [128]u16
+	class_len := GetClassNameW(hwnd, &class_buf[0], 128)
+	if class_len <= 0 {
+		return
+	}
+
+	is_uwp_flyout :=
+		utf16_equals(&class_buf[0], class_len, "Windows.UI.Core.CoreWindow") ||
+		utf16_equals(&class_buf[0], class_len, "ApplicationFrameWindow") ||
+		utf16_equals(&class_buf[0], class_len, "ClockFlyoutWindow")
+
+	if !is_uwp_flyout {
+		return
+	}
+
+	win.GetWindowRect(hwnd, &rect)
+	w := rect.right - rect.left
+	h := rect.bottom - rect.top
+
+	work_area: win.RECT
+	win.SystemParametersInfoW(win.SPI_GETWORKAREA, 0, &work_area, 0)
+
+	near_right := math.abs(rect.right - work_area.right) <= 20
+	near_bottom := math.abs(rect.bottom - work_area.bottom) <= 20
+	valid_size := w >= 300 && w <= 500 && h >= 300 && h <= 850
+
+	focused = near_right && near_bottom && valid_size
+	return
 }
 
 tray_wnd_proc :: proc "system" (
@@ -423,13 +432,19 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 	GdipCreateFromHDC(mem_dc, &gfx)
 	defer GdipDeleteGraphics(gfx)
 	GdipSetSmoothingMode(gfx, 4) // SmoothingModeAntiAlias
+
+	acc_r, acc_g, acc_b, is_light := get_windows_theme()
+	bg_rgb: u8 = is_light ? 242 : 0
+	hour_rgb: u8 = is_light ? 20 : 255
+	min_rgb: u8 = is_light ? 60 : 225
+
 	// 1. Вся область очищается с альфой 1 — здесь будет размытый контур Acrylic
-	GdipGraphicsClear(gfx, argb(175, 0, 0, 0))
+	GdipGraphicsClear(gfx, argb(1, bg_rgb, bg_rgb, bg_rgb))
 
 	// 2. Внутренняя область заливается сплошным чёрным (alpha = 255)
 	OUTLINE_W :: f32(1.0) // Толщина размытой рамки вокруг прямоугольника
 	inner_brush: GpBrush
-	GdipCreateSolidFill(argb(150, 0, 0, 0), &inner_brush)
+	GdipCreateSolidFill(argb(255, bg_rgb, bg_rgb, bg_rgb), &inner_brush)
 	GdipFillRectangle(
 		gfx,
 		inner_brush,
@@ -443,10 +458,6 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 	// Subtle border & divider matching Windows 10 flyout
 	border_pen: GpPen
 	GdipCreatePen1(argb(180, 75, 75, 75), 1.0, 2, &border_pen)
-	// GdipDrawLine(gfx, border_pen, 0.5, 0.5, f32(w) - 0.5, 0.5)
-	// GdipDrawLine(gfx, border_pen, 0.5, 0.5, 0.5, f32(h))
-	// GdipDrawLine(gfx, border_pen, f32(w) - 0.5, 0.5, f32(w) - 0.5, f32(h))
-	// GdipDrawLine(gfx, border_pen, 0, f32(h) - 0.5, f32(w), f32(h) - 0.5)
 	GdipDrawLine(gfx, border_pen, 0, 0, f32(w), 0)
 	GdipDrawLine(gfx, border_pen, 0, 0, 0, f32(h))
 	GdipDrawLine(gfx, border_pen, f32(w), 0, f32(w), f32(h))
@@ -525,4 +536,78 @@ draw_gp_hand :: proc "system" (gfx: GpGraphics, x1, y1, x2, y2, width: f32, colo
 	GdipCreatePen1(color, width, 2, &pen)
 	GdipDrawLine(gfx, pen, x1, y1, x2, y2)
 	GdipDeletePen(pen)
+}
+
+get_windows_theme :: proc "system" () -> (accent_r, accent_g, accent_b: u8, is_light: bool) {
+	// Значения по умолчанию (синий акцент и тёмная тема)
+	accent_r, accent_g, accent_b = 0, 150, 255
+	is_light = false
+
+	// 1. Читаем основной акцентный цвет Windows (AccentColor в формате AABBGGRR)
+	dwm_key: win.HKEY
+	if win.RegOpenKeyExW(
+		   win.HKEY_CURRENT_USER,
+		   win.L("Software\\Microsoft\\Windows\\DWM"),
+		   0,
+		   win.KEY_READ,
+		   &dwm_key,
+	   ) ==
+	   0 {
+		defer win.RegCloseKey(dwm_key)
+		color_val: u32
+		data_size: u32 = size_of(u32)
+		if RegQueryValueExW(
+			   dwm_key,
+			   win.L("AccentColor"),
+			   nil,
+			   nil,
+			   (^win.BYTE)(&color_val),
+			   &data_size,
+		   ) ==
+		   0 {
+			accent_r = u8(color_val & 0xFF)
+			accent_g = u8((color_val >> 8) & 0xFF)
+			accent_b = u8((color_val >> 16) & 0xFF)
+		}
+	}
+
+	// 2. Проверяем, светлая или тёмная тема системы (SystemUsesLightTheme: 1 = светлая, 0 = тёмная)
+	pers_key: win.HKEY
+	if win.RegOpenKeyExW(
+		   win.HKEY_CURRENT_USER,
+		   win.L("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+		   0,
+		   win.KEY_READ,
+		   &pers_key,
+	   ) ==
+	   0 {
+		defer win.RegCloseKey(pers_key)
+		light_val: u32
+		data_size: u32 = size_of(u32)
+		if RegQueryValueExW(
+			   pers_key,
+			   win.L("SystemUsesLightTheme"),
+			   nil,
+			   nil,
+			   (^win.BYTE)(&light_val),
+			   &data_size,
+		   ) ==
+		   0 {
+			is_light = (light_val != 0)
+		}
+	}
+
+	return
+}
+
+utf16_equals :: proc "system" (buf: [^]u16, buf_len: i32, target: string) -> bool {
+	if int(buf_len) != len(target) {
+		return false
+	}
+	for i in 0 ..< buf_len {
+		if buf[i] != u16(target[i]) {
+			return false
+		}
+	}
+	return true
 }

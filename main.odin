@@ -47,6 +47,8 @@ foreign gdi32 {
 foreign user32 {
 	GetClassNameW :: proc(hWnd: win.HWND, lpClassName: [^]u16, nMaxCount: i32) -> i32 ---
 	UpdateLayeredWindow :: proc(hWnd: win.HWND, hdcDst: win.HDC, pptDst: ^win.POINT, psize: ^win.SIZE, hdcSrc: win.HDC, pptSrc: ^win.POINT, crKey: win.COLORREF, pblend: ^BLENDFUNCTION, dwFlags: u32) -> win.BOOL ---
+	CreateIconFromResourceEx :: proc(presbits: [^]u8, dwResSize: u32, fIcon: win.BOOL, dwVer: u32, cxDesired: i32, cyDesired: i32, Flags: u32) -> win.HICON ---
+	LookupIconIdFromDirectoryEx :: proc(presbits: [^]u8, fIcon: win.BOOL, cxDesired: i32, cyDesired: i32, Flags: u32) -> i32 ---
 }
 
 // GDI+ bindings
@@ -100,6 +102,19 @@ WINDOWCOMPOSITIONATTRIBDATA :: struct {
 	cbData: uint,
 }
 
+colors := struct {
+	bg_light, bg_dark, outline, outer_dial_ring, hour_ticks, hand, seconds_hand: ARGB,
+} {
+	bg_light        = argb(255, 242, 242, 242),
+	bg_dark         = argb(255, 32, 32, 32),
+	outline         = argb(180, 75, 75, 75),
+	outer_dial_ring = argb(255, 110, 110, 110),
+	hour_ticks      = argb(255, 190, 190, 190),
+	hand            = argb(255, 255, 255, 255),
+}
+
+ICON_BYTES :: #load("assets/tray_icon.ico")
+
 SetWindowCompositionAttributeProc :: #type proc "system" (
 	hwnd: win.HWND,
 	data: ^WINDOWCOMPOSITIONATTRIBDATA,
@@ -109,7 +124,6 @@ WM_TRAYICON :: win.WM_APP + 1
 ID_TRAY_ICON :: 1
 ID_MENU_EXIT :: 1001
 TIMER_MAIN :: 1
-
 POPUP_SIZE :: 240
 GAP :: 0
 
@@ -126,7 +140,7 @@ main :: proc() {
 
 	instance := win.HINSTANCE(win.GetModuleHandleW(nil))
 	tray_hwnd := create_tray_window(instance)
-	popup_hwnd := create_clock_popup(instance)
+	popup_hwnd = create_clock_popup(instance)
 
 	enable_win10_acrylic(popup_hwnd)
 	add_tray_icon(tray_hwnd)
@@ -221,13 +235,18 @@ enable_win10_acrylic :: proc "system" (hwnd: win.HWND) {
 }
 
 add_tray_icon :: proc(tray_hwnd: win.HWND) {
+	icon := load_embedded_ico(ICON_BYTES, 32)
+	if icon == nil {
+		icon = win.LoadIconW(nil, cstring16(rawptr(win.IDI_APPLICATION)))
+	}
+
 	nid = win.NOTIFYICONDATAW {
 		cbSize           = size_of(win.NOTIFYICONDATAW),
 		hWnd             = tray_hwnd,
 		uID              = ID_TRAY_ICON,
 		uFlags           = win.NIF_ICON | win.NIF_MESSAGE | win.NIF_TIP,
 		uCallbackMessage = WM_TRAYICON,
-		hIcon            = win.LoadIconW(nil, cstring16(rawptr(win.IDI_APPLICATION))),
+		hIcon            = icon,
 	}
 	tip := win.L("Radial Clock (MSK)")
 	mem.copy(&nid.szTip[0], rawptr(tip), 19 * size_of(u16))
@@ -434,17 +453,16 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 	GdipSetSmoothingMode(gfx, 4) // SmoothingModeAntiAlias
 
 	acc_r, acc_g, acc_b, is_light := get_windows_theme()
-	bg_rgb: u8 = is_light ? 242 : 0
-	hour_rgb: u8 = is_light ? 20 : 255
-	min_rgb: u8 = is_light ? 60 : 225
+	colors.seconds_hand = argb(255, acc_r, acc_g, acc_b)
 
+	bg_color := is_light ? colors.bg_light : colors.bg_dark
 	// 1. Вся область очищается с альфой 1 — здесь будет размытый контур Acrylic
-	GdipGraphicsClear(gfx, argb(1, bg_rgb, bg_rgb, bg_rgb))
+	GdipGraphicsClear(gfx, bg_color)
 
 	// 2. Внутренняя область заливается сплошным чёрным (alpha = 255)
 	OUTLINE_W :: f32(1.0) // Толщина размытой рамки вокруг прямоугольника
 	inner_brush: GpBrush
-	GdipCreateSolidFill(argb(255, bg_rgb, bg_rgb, bg_rgb), &inner_brush)
+	GdipCreateSolidFill(bg_color, &inner_brush)
 	GdipFillRectangle(
 		gfx,
 		inner_brush,
@@ -457,7 +475,7 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 
 	// Subtle border & divider matching Windows 10 flyout
 	border_pen: GpPen
-	GdipCreatePen1(argb(180, 75, 75, 75), 1.0, 2, &border_pen)
+	GdipCreatePen1(colors.outline, 1.0, 2, &border_pen)
 	GdipDrawLine(gfx, border_pen, 0, 0, f32(w), 0)
 	GdipDrawLine(gfx, border_pen, 0, 0, 0, f32(h))
 	GdipDrawLine(gfx, border_pen, f32(w), 0, f32(w), f32(h))
@@ -469,13 +487,13 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 	cy := f32(h) / 2.0
 	radius := f32(h) / 2.0 - 22.0
 	ring_pen: GpPen
-	GdipCreatePen1(argb(255, 110, 110, 110), 3, 2, &ring_pen)
+	GdipCreatePen1(colors.outer_dial_ring, 3, 2, &ring_pen)
 	GdipDrawEllipse(gfx, ring_pen, cx - radius, cy - radius, radius * 2.0, radius * 2.0)
 	GdipDeletePen(ring_pen)
 
 	// Hour ticks
 	tick_pen: GpPen
-	GdipCreatePen1(argb(255, 190, 190, 190), 1.8, 2, &tick_pen)
+	GdipCreatePen1(colors.hour_ticks, 1.8, 2, &tick_pen)
 	for i in 0 ..< 12 {
 		angle := f64(i) * (math.PI / 6.0) - (math.PI / 2.0)
 		x1 := cx + f32(math.cos(angle)) * (radius - 10.0)
@@ -485,12 +503,14 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 		GdipDrawLine(gfx, tick_pen, x1, y1, x2, y2)
 	}
 	GdipDeletePen(tick_pen)
+
 	// Moscow Time (UTC+3)
 	now_msk := time.time_add(time.now(), 3 * time.Hour)
 	hr, mn, sc := time.clock_from_time(now_msk)
 	sec_angle := f64(sc) * (math.PI / 30.0) - (math.PI / 2.0)
 	min_angle := (f64(mn) + f64(sc) / 60.0) * (math.PI / 30.0) - (math.PI / 2.0)
 	hour_angle := (f64(hr % 12) + f64(mn) / 60.0) * (math.PI / 6.0) - (math.PI / 2.0)
+
 	// Hands
 	draw_gp_hand(
 		gfx,
@@ -499,7 +519,7 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 		cx + f32(math.cos(hour_angle)) * (radius * 0.50),
 		cy + f32(math.sin(hour_angle)) * (radius * 0.50),
 		3.5,
-		argb(255, 255, 255, 255),
+		colors.hand,
 	)
 	draw_gp_hand(
 		gfx,
@@ -508,7 +528,7 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 		cx + f32(math.cos(min_angle)) * (radius * 0.75),
 		cy + f32(math.sin(min_angle)) * (radius * 0.75),
 		2.5,
-		argb(255, 225, 225, 225),
+		colors.hand,
 	)
 	draw_gp_hand(
 		gfx,
@@ -517,7 +537,7 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 		cx + f32(math.cos(sec_angle)) * (radius * 0.85),
 		cy + f32(math.sin(sec_angle)) * (radius * 0.85),
 		1.5,
-		argb(255, 0, 150, 255),
+		argb(255, acc_r, acc_g, acc_b),
 	)
 	pt_dst := win.POINT{x, y}
 	sz := win.SIZE{w, h}
@@ -542,29 +562,30 @@ get_windows_theme :: proc "system" () -> (accent_r, accent_g, accent_b: u8, is_l
 	// Значения по умолчанию (синий акцент и тёмная тема)
 	accent_r, accent_g, accent_b = 0, 150, 255
 	is_light = false
+	open_status, query_status: i32
 
 	// 1. Читаем основной акцентный цвет Windows (AccentColor в формате AABBGGRR)
 	dwm_key: win.HKEY
-	if win.RegOpenKeyExW(
-		   win.HKEY_CURRENT_USER,
-		   win.L("Software\\Microsoft\\Windows\\DWM"),
-		   0,
-		   win.KEY_READ,
-		   &dwm_key,
-	   ) ==
-	   0 {
+	open_status = win.RegOpenKeyExW(
+		win.HKEY_CURRENT_USER,
+		win.L("Software\\Microsoft\\Windows\\DWM"),
+		0,
+		win.KEY_READ,
+		&dwm_key,
+	)
+	if open_status == i32(win.ERROR_SUCCESS) {
 		defer win.RegCloseKey(dwm_key)
 		color_val: u32
 		data_size: u32 = size_of(u32)
-		if RegQueryValueExW(
-			   dwm_key,
-			   win.L("AccentColor"),
-			   nil,
-			   nil,
-			   (^win.BYTE)(&color_val),
-			   &data_size,
-		   ) ==
-		   0 {
+		query_status := RegQueryValueExW(
+			dwm_key,
+			win.L("AccentColor"),
+			nil,
+			nil,
+			(^win.BYTE)(&color_val),
+			&data_size,
+		)
+		if query_status == i32(win.ERROR_SUCCESS) {
 			accent_r = u8(color_val & 0xFF)
 			accent_g = u8((color_val >> 8) & 0xFF)
 			accent_b = u8((color_val >> 16) & 0xFF)
@@ -573,26 +594,26 @@ get_windows_theme :: proc "system" () -> (accent_r, accent_g, accent_b: u8, is_l
 
 	// 2. Проверяем, светлая или тёмная тема системы (SystemUsesLightTheme: 1 = светлая, 0 = тёмная)
 	pers_key: win.HKEY
-	if win.RegOpenKeyExW(
-		   win.HKEY_CURRENT_USER,
-		   win.L("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-		   0,
-		   win.KEY_READ,
-		   &pers_key,
-	   ) ==
-	   0 {
+	open_status = win.RegOpenKeyExW(
+		win.HKEY_CURRENT_USER,
+		win.L("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+		0,
+		win.KEY_READ,
+		&pers_key,
+	)
+	if open_status == i32(win.ERROR_SUCCESS) {
 		defer win.RegCloseKey(pers_key)
 		light_val: u32
 		data_size: u32 = size_of(u32)
-		if RegQueryValueExW(
-			   pers_key,
-			   win.L("SystemUsesLightTheme"),
-			   nil,
-			   nil,
-			   (^win.BYTE)(&light_val),
-			   &data_size,
-		   ) ==
-		   0 {
+		query_status := RegQueryValueExW(
+			pers_key,
+			win.L("SystemUsesLightTheme"),
+			nil,
+			nil,
+			(^win.BYTE)(&light_val),
+			&data_size,
+		)
+		if query_status == i32(win.ERROR_SUCCESS) {
 			is_light = (light_val != 0)
 		}
 	}
@@ -610,4 +631,15 @@ utf16_equals :: proc "system" (buf: [^]u16, buf_len: i32, target: string) -> boo
 		}
 	}
 	return true
+}
+
+load_embedded_ico :: proc(ico_data: []u8, size: i32) -> win.HICON {
+	ptr := raw_data(ico_data)
+	offset := LookupIconIdFromDirectoryEx(ptr, true, size, size, 0)
+	if offset <= 0 {
+		return nil
+	}
+	res_ptr := ([^]u8)(uintptr(ptr) + uintptr(offset))
+	res_size := u32(len(ico_data) - int(offset))
+	return CreateIconFromResourceEx(res_ptr, res_size, true, 0x00030000, size, size, 0)
 }

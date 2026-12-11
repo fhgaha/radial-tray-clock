@@ -113,7 +113,10 @@ colors := struct {
 	hand            = argb(255, 255, 255, 255),
 }
 
-ICON_BYTES :: #load("assets/tray_icon.ico")
+last_is_light: bool
+
+ICON_BLACK_BYTES :: #load("assets/tray_icon_black.ico")
+ICON_WHITE_BYTES :: #load("assets/tray_icon_white.ico")
 
 SetWindowCompositionAttributeProc :: #type proc "system" (
 	hwnd: win.HWND,
@@ -234,11 +237,18 @@ enable_win10_acrylic :: proc "system" (hwnd: win.HWND) {
 	set_wca(hwnd, &data)
 }
 
-add_tray_icon :: proc(tray_hwnd: win.HWND) {
-	icon := load_embedded_ico(ICON_BYTES, 32)
+get_tray_icon :: proc "system" (is_light: bool) -> win.HICON {
+	ico_bytes := is_light ? ICON_BLACK_BYTES : ICON_WHITE_BYTES
+	icon := load_embedded_ico(ico_bytes, 32)
 	if icon == nil {
 		icon = win.LoadIconW(nil, cstring16(rawptr(win.IDI_APPLICATION)))
 	}
+	return icon
+}
+
+add_tray_icon :: proc(tray_hwnd: win.HWND) {
+	_, _, _, is_light := get_windows_theme()
+	last_is_light = is_light
 
 	nid = win.NOTIFYICONDATAW {
 		cbSize           = size_of(win.NOTIFYICONDATAW),
@@ -246,7 +256,7 @@ add_tray_icon :: proc(tray_hwnd: win.HWND) {
 		uID              = ID_TRAY_ICON,
 		uFlags           = win.NIF_ICON | win.NIF_MESSAGE | win.NIF_TIP,
 		uCallbackMessage = WM_TRAYICON,
-		hIcon            = icon,
+		hIcon            = get_tray_icon(is_light),
 	}
 	tip := win.L("Radial Clock (MSK)")
 	mem.copy(&nid.szTip[0], rawptr(tip), 19 * size_of(u16))
@@ -453,8 +463,17 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 	GdipSetSmoothingMode(gfx, 4) // SmoothingModeAntiAlias
 
 	acc_r, acc_g, acc_b, is_light := get_windows_theme()
-	colors.seconds_hand = argb(255, acc_r, acc_g, acc_b)
 
+	if is_light != last_is_light {
+		last_is_light = is_light
+		if nid.hIcon != nil {
+			win.DestroyIcon(nid.hIcon)
+		}
+		nid.hIcon = get_tray_icon(is_light)
+		win.Shell_NotifyIconW(win.NIM_MODIFY, &nid)
+	}
+
+	colors.seconds_hand = argb(255, acc_r, acc_g, acc_b)
 	bg_color := is_light ? colors.bg_light : colors.bg_dark
 	// 1. Вся область очищается с альфой 1 — здесь будет размытый контур Acrylic
 	GdipGraphicsClear(gfx, bg_color)
@@ -539,6 +558,7 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 		1.5,
 		argb(255, acc_r, acc_g, acc_b),
 	)
+
 	pt_dst := win.POINT{x, y}
 	sz := win.SIZE{w, h}
 	pt_src := win.POINT{0, 0}
@@ -633,7 +653,7 @@ utf16_equals :: proc "system" (buf: [^]u16, buf_len: i32, target: string) -> boo
 	return true
 }
 
-load_embedded_ico :: proc(ico_data: []u8, size: i32) -> win.HICON {
+load_embedded_ico :: proc "system" (ico_data: []u8, size: i32) -> win.HICON {
 	ptr := raw_data(ico_data)
 	offset := LookupIconIdFromDirectoryEx(ptr, true, size, size, 0)
 	if offset <= 0 {

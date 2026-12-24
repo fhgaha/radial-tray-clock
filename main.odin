@@ -103,11 +103,10 @@ WINDOWCOMPOSITIONATTRIBDATA :: struct {
 }
 
 colors := struct {
-	bg_light, bg_dark, outline, outer_dial_ring, hour_ticks, hand, seconds_hand: ARGB,
+	bg_light, bg_dark, outer_dial_ring, hour_ticks, hand, seconds_hand: ARGB,
 } {
 	bg_light        = argb(255, 242, 242, 242),
 	bg_dark         = argb(255, 32, 32, 32),
-	outline         = argb(180, 75, 75, 75),
 	outer_dial_ring = argb(255, 110, 110, 110),
 	hour_ticks      = argb(255, 190, 190, 190),
 	hand            = argb(255, 255, 255, 255),
@@ -493,13 +492,13 @@ render_layered_clock :: proc "system" (x, y, w, h: i32) {
 	GdipDeleteBrush(inner_brush)
 
 	// Subtle border & divider matching Windows 10 flyout
-	border_pen: GpPen
-	GdipCreatePen1(colors.outline, 1.0, 2, &border_pen)
-	GdipDrawLine(gfx, border_pen, 0, 0, f32(w), 0)
-	GdipDrawLine(gfx, border_pen, 0, 0, 0, f32(h))
-	GdipDrawLine(gfx, border_pen, f32(w), 0, f32(w), f32(h))
-	GdipDrawLine(gfx, border_pen, 0, f32(h), f32(w), f32(h))
-	GdipDeletePen(border_pen)
+	// border_pen: GpPen
+	// GdipCreatePen1(colors.outline, 1.0, 2, &border_pen)
+	// GdipDrawLine(gfx, border_pen, 0, 0, f32(w), 0)
+	// GdipDrawLine(gfx, border_pen, 0, 0, 0, f32(h))
+	// GdipDrawLine(gfx, border_pen, f32(w), 0, f32(w), f32(h))
+	// GdipDrawLine(gfx, border_pen, 0, f32(h), f32(w), f32(h))
+	// GdipDeletePen(border_pen)
 
 	// Outer dial ring
 	cx := f32(w) / 2.0
